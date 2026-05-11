@@ -3,10 +3,12 @@ import SyncEngine from "./main";
 
 export interface SyncEngineSettings {
 	backendUrl: string;
+	clientId: string;
 }
 
 export const DEFAULT_SETTINGS: SyncEngineSettings = {
-	backendUrl: 'http://localhost:3000'
+	backendUrl: 'http://localhost:3000',
+	clientId: ''
 }
 
 export class SyncEngineSettingTab extends PluginSettingTab {
