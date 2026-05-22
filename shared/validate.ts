@@ -15,6 +15,7 @@ const authPacketSchema = z.object({
 const pullSincePacketSchema = z.object({
     type: z.literal(opType.PullSince),
     revision: revisionSchema,
+    snapshotCursor: z.number().int().nonnegative().optional(),
 });
 
 const updateBatchPacketSchema = z.object({
@@ -78,6 +79,14 @@ const snapshotResetPacketSchema = z.object({
     files: z.array(z.record(z.unknown())),
 });
 
+const snapshotPagePacketSchema = z.object({
+    type: z.literal(opType.SnapshotPage),
+    targetRevision: revisionSchema,
+    cursor: z.number().int().nonnegative(),
+    files: z.array(z.record(z.unknown())),
+    hasMore: z.boolean(),
+});
+
 const bootstrapCreatePacketSchema = z.object({
     type: z.literal(opType.BootstrapCreate),
     vaultName: z.string().min(1),
@@ -133,6 +142,7 @@ const packetSchemas: Record<string, z.ZodType<unknown>> = {
     [opType.InitRequired]: initRequiredPacketSchema,
     [opType.ChangeBatch]: changeBatchPacketSchema,
     [opType.SnapshotReset]: snapshotResetPacketSchema,
+    [opType.SnapshotPage]: snapshotPagePacketSchema,
     [opType.BootstrapCreate]: bootstrapCreatePacketSchema,
     [opType.BootstrapStatus]: bootstrapStatusPacketSchema,
     [opType.DocSync]: docSyncPacketSchema,

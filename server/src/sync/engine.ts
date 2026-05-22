@@ -22,6 +22,8 @@ export const defaultCompactionConfig: CompactionConfig = {
   bytes: 1024 * 1024,
 };
 
+export const SNAPSHOT_PAGE_SIZE = 75;
+
 let compactionConfig: CompactionConfig = { ...defaultCompactionConfig };
 
 export function setCompactionConfig(config: Partial<CompactionConfig>): void {
@@ -229,8 +231,8 @@ function rowToChange(row: EventRow): ServerChange {
   };
 }
 
-export async function snapshotPacket(): Promise<Extract<wsPacket, { type: opType.SnapshotReset }>> {
-  const files = await sql<ServerFileRow[]>`
+async function listLiveSnapshotFiles(): Promise<ServerFileRow[]> {
+  return sql<ServerFileRow[]>`
     SELECT
       path,
       content,
@@ -249,10 +251,32 @@ export async function snapshotPacket(): Promise<Extract<wsPacket, { type: opType
     WHERE deleted = FALSE
     ORDER BY is_folder DESC, path ASC;
   `;
+}
+
+export async function snapshotPacket(): Promise<Extract<wsPacket, { type: opType.SnapshotReset }>> {
+  const files = await listLiveSnapshotFiles();
   return {
     type: opType.SnapshotReset,
     targetRevision: await getServerRevision(),
     files: files.filter(row => shouldSyncPath(row.path)).map(rowToSnapshotChange),
+  };
+}
+
+export async function snapshotPagePacket(
+  cursor: number,
+  pageSize = SNAPSHOT_PAGE_SIZE,
+): Promise<Extract<wsPacket, { type: opType.SnapshotPage }>> {
+  const files = (await listLiveSnapshotFiles())
+    .filter(row => shouldSyncPath(row.path))
+    .map(rowToSnapshotChange);
+  const slice = files.slice(cursor, cursor + pageSize);
+  const nextCursor = cursor + slice.length;
+  return {
+    type: opType.SnapshotPage,
+    targetRevision: await getServerRevision(),
+    cursor: nextCursor,
+    files: slice,
+    hasMore: nextCursor < files.length,
   };
 }
 
@@ -874,14 +898,16 @@ export async function handlePull(packet: Extract<wsPacket, { type: opType.PullSi
 
   const compactedRevision = await getCompactedRevision();
   if (BigInt(packet.revision) < BigInt(compactedRevision) || packet.revision === "0") {
-    const snapshot = await snapshotPacket();
-    log.info("pull returning snapshot reset", {
+    const page = await snapshotPagePacket(packet.snapshotCursor ?? 0);
+    log.info("pull returning snapshot page", {
       requestedRevision: packet.revision,
       compactedRevision,
-      targetRevision: snapshot.targetRevision,
-      files: snapshot.files.length,
+      snapshotCursor: packet.snapshotCursor ?? 0,
+      targetRevision: page.targetRevision,
+      files: page.files.length,
+      hasMore: page.hasMore,
     });
-    return snapshot;
+    return page;
   }
 
   const batch = await changeBatchPacket(packet.revision);

@@ -6,6 +6,7 @@ import { docStateFromContent, MARKDOWN_FIELD } from "../../../shared/yjsSeed";
 import { opType, outboxData } from "../../../shared/types";
 import { encodePacket } from "../../../shared/protocol";
 import { SyncClient } from "./SyncClient";
+import { defaultSyncPerfFlags } from "../syncPerfFlags";
 import { DocSync } from "../yjs/DocSync";
 import { YjsStateStore } from "../yjs/YjsStateStore";
 import { OutboxSegment, OutboxStore } from "../db/db";
@@ -250,6 +251,7 @@ async function makeClient(
             clientKey: "obs_sync_test",
             clientName: "Client",
             lastPulledRevision: "0",
+            perfFlags: defaultSyncPerfFlags(false),
         },
         undefined,
         undefined,

@@ -1,7 +1,10 @@
+import { ChangeSet } from "@codemirror/state";
 import { MarkdownView, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder } from 'obsidian';
 import * as Y from 'yjs';
 import {DEFAULT_SETTINGS, SyncEngineSettings, SyncEngineSettingTab} from "./settings";
 import { JsonlOutboxStore, OutboxStore } from 'db/db';
+import { activeOutboxSegmentLimits, defaultSyncPerfFlags, mergeSyncPerfFlags } from './syncPerfFlags';
+import { YjsStateWriteCoalescer } from 'yjs/YjsStateWriteCoalescer';
 import { EditorView, ViewUpdate } from "@codemirror/view";
 import { EditorSelection } from "@codemirror/state";
 import { BootstrapStatus, outboxData, Path } from "../../shared/types";
@@ -16,7 +19,7 @@ import { errorContext } from "../../shared/logger";
 import { log } from "./logger";
 
 const INLINE_BYTES_LIMIT = 64 * 1024;
-const CONFIG_DIR_POLL_MS = Platform.isMobile ? 30_000 : 2000;
+const CONFIG_DIR_POLL_MS_DESKTOP = 2000;
 type ConfigDirScanMode = "baseline" | "enqueue";
 
 function generateClientId(): string {
@@ -91,6 +94,11 @@ export default class SyncEngine extends Plugin {
 	private yjsIndexerStarted = false;
 	/** Content hashes of syncable config files on disk before the first startup pull. */
 	private bootConfigSha = new Map<Path, string>();
+	private yjsStateCoalescer: YjsStateWriteCoalescer | null = null;
+	private pendingEditorBurst = new Map<Path, { changes: ChangeSet; startDoc: string; endDoc: string }>();
+	private editorBurstTimers = new Map<Path, number>();
+	private syncTouchUntil = new Map<Path, number>();
+	private configDirPollInterval: number | null = null;
 	/** Last config file bytes applied from the server during startup/live pull. */
 	private serverConfigBytes = new Map<Path, Uint8Array>();
 	private serverConfigSha = new Map<Path, string>();
@@ -103,8 +111,13 @@ export default class SyncEngine extends Plugin {
 			clientName: this.settings.clientName,
 			lastPulledRevision: this.settings.lastPulledRevision,
 		});
-		this.db = new JsonlOutboxStore(this.app, this.manifest);
+		const perfFlags = mergeSyncPerfFlags(this.settings.perfFlags, Platform.isMobile);
+		this.settings.perfFlags = perfFlags;
+		this.db = new JsonlOutboxStore(this.app, this.manifest, activeOutboxSegmentLimits(perfFlags, Platform.isMobile));
 		this.yjsStateStore = new YjsStateStore(this.app, this.manifest);
+		if (perfFlags.debounceStateMs > 0) {
+			this.yjsStateCoalescer = new YjsStateWriteCoalescer(this.yjsStateStore, perfFlags.debounceStateMs);
+		}
 		this.docs = new Map<Path, DocSync>();
 		this.pendingDocs = new Map<Path, Promise<DocSync>>();
 		this.editorChangeQueues = new Map<Path, Promise<void>>();
@@ -114,7 +127,9 @@ export default class SyncEngine extends Plugin {
 		this.bootstrapStatusBarEl = this.addStatusBarItem();
 		this.bootstrapStatusBarEl.addClass("sync-engine-bootstrap-statusbar");
 		this.renderBootstrapStatusBar();
-		void this.captureBootConfigShas();
+		if (!perfFlags.deferBootConfigCapture) {
+			void this.captureBootConfigShas();
+		}
 		this.yjsIndexer = new VaultYjsIndexer(
 			this.app,
 			this.yjsStateStore,
@@ -142,6 +157,9 @@ export default class SyncEngine extends Plugin {
 			(path) => this.docs.get(path),
 			(status) => this.setBootstrapStatus(status),
 			() => {
+				if (perfFlags.deferBootConfigCapture && !Platform.isMobile) {
+					void this.captureBootConfigShas();
+				}
 				this.startConfigDirPoller();
 				if (!Platform.isMobile) {
 					this.startYjsIndexer();
@@ -169,7 +187,7 @@ export default class SyncEngine extends Plugin {
 		}));
 		this.registerEvent(this.app.vault.on("modify", file => {
 			log.debug("vault modify event", { path: file.path, type: file instanceof TFolder ? "folder" : "file" });
-			void this.yjsIndexer.ensureFile(file);
+			void this.maybeIndexModifiedFile(file);
 			void this.queueNonMarkdownUpsert(file);
 		}));
 		this.registerEvent(this.app.vault.on("delete", file => {
@@ -191,6 +209,51 @@ export default class SyncEngine extends Plugin {
 
 		this.addSettingTab(new SyncEngineSettingTab(this.app, this));
 		this.registerEditorExtension(this.makeEditorOutboxExtension());
+		if (perfFlags.pauseWhenHidden && typeof document !== "undefined") {
+			this.registerDomEvent(document, "visibilitychange", () => {
+				if (document.visibilityState === "hidden") {
+					this.syncClient?.pauseBackgroundWork();
+					void this.flushAllYjsState();
+				} else {
+					this.syncClient?.resumeBackgroundWork();
+				}
+			});
+		}
+	}
+
+	private perfFlags(): ReturnType<typeof mergeSyncPerfFlags> {
+		return mergeSyncPerfFlags(this.settings.perfFlags, Platform.isMobile);
+	}
+
+	private async maybeIndexModifiedFile(file: TAbstractFile): Promise<void> {
+		if (!(file instanceof TFile) || file.extension !== "md") {
+			return;
+		}
+		const flags = this.perfFlags();
+		if (flags.skipIndexerWhenDocOpen && this.docs.has(file.path)) {
+			return;
+		}
+		const touchUntil = this.syncTouchUntil.get(file.path);
+		if (touchUntil !== undefined && Date.now() < touchUntil) {
+			return;
+		}
+		await this.yjsIndexer.ensureFile(file);
+	}
+
+	markSyncTouch(path: Path): void {
+		const ms = this.perfFlags().skipIndexerOnSyncTouchMs;
+		if (ms > 0) {
+			this.syncTouchUntil.set(path, Date.now() + ms);
+		}
+	}
+
+	private async flushAllYjsState(): Promise<void> {
+		if (this.yjsStateCoalescer) {
+			await this.yjsStateCoalescer.flushAll();
+		}
+		for (const doc of this.docs.values()) {
+			await doc.flushPersistedState();
+		}
 	}
 
 	private makeEditorOutboxExtension(){
@@ -214,24 +277,72 @@ export default class SyncEngine extends Plugin {
 	}
 
 	private queueEditorChange(update: ViewUpdate, pathID: Path): void {
-		const previous = this.editorChangeQueues.get(pathID) ?? Promise.resolve();
-		const next = previous
-			.catch(() => {})
-			.then(() => this.handleEditorChange(update, pathID))
-			.catch(error => {
-				log.error("failed to process editor change", { path: pathID, ...errorContext(error) });
-				new Notice(`Sync outbox write failed: ${errorMessage(error)}`);
-			})
-			.finally(() => {
-				if (this.editorChangeQueues.get(pathID) === next) {
-					this.editorChangeQueues.delete(pathID);
-				}
+		const debounceMs = this.perfFlags().debounceEditorMs;
+		if (debounceMs <= 0) {
+			const previous = this.editorChangeQueues.get(pathID) ?? Promise.resolve();
+			const next = previous
+				.catch(() => {})
+				.then(() => this.handleEditorChange(update.changes, pathID, update.startState.doc.toString(), update.state.doc.toString()))
+				.catch(error => {
+					log.error("failed to process editor change", { path: pathID, ...errorContext(error) });
+					new Notice(`Sync outbox write failed: ${errorMessage(error)}`);
+				})
+				.finally(() => {
+					if (this.editorChangeQueues.get(pathID) === next) {
+						this.editorChangeQueues.delete(pathID);
+					}
+				});
+			this.editorChangeQueues.set(pathID, next);
+			return;
+		}
+
+		const existing = this.pendingEditorBurst.get(pathID);
+		if (existing) {
+			existing.changes = existing.changes.compose(update.changes);
+			existing.endDoc = update.state.doc.toString();
+		} else {
+			this.pendingEditorBurst.set(pathID, {
+				changes: update.changes,
+				startDoc: update.startState.doc.toString(),
+				endDoc: update.state.doc.toString(),
 			});
-		this.editorChangeQueues.set(pathID, next);
+		}
+		const priorTimer = this.editorBurstTimers.get(pathID);
+		if (priorTimer !== undefined) {
+			window.clearTimeout(priorTimer);
+		}
+		const timer = window.setTimeout(() => {
+			this.editorBurstTimers.delete(pathID);
+			const burst = this.pendingEditorBurst.get(pathID);
+			this.pendingEditorBurst.delete(pathID);
+			if (!burst) {
+				return;
+			}
+			const previous = this.editorChangeQueues.get(pathID) ?? Promise.resolve();
+			const next = previous
+				.catch(() => {})
+				.then(() => this.handleEditorChange(burst.changes, pathID, burst.startDoc, burst.endDoc))
+				.catch(error => {
+					log.error("failed to process debounced editor change", { path: pathID, ...errorContext(error) });
+					new Notice(`Sync outbox write failed: ${errorMessage(error)}`);
+				})
+				.finally(() => {
+					if (this.editorChangeQueues.get(pathID) === next) {
+						this.editorChangeQueues.delete(pathID);
+					}
+				});
+			this.editorChangeQueues.set(pathID, next);
+		}, debounceMs);
+		this.editorBurstTimers.set(pathID, timer);
 	}
 
-	private async handleEditorChange(update: ViewUpdate, pathID: Path): Promise<void> {
-		const doc = await this.getOrCreateDoc(pathID, update.startState.doc.toString());
+	private async handleEditorChange(
+		changes: ChangeSet,
+		pathID: Path,
+		startDoc: string,
+		endDoc: string,
+	): Promise<void> {
+		const doc = await this.getOrCreateDoc(pathID, startDoc);
 		const row: outboxData = {
 			mutationId: crypto.randomUUID(),
 			operation: "YjsUpdate",
@@ -239,10 +350,10 @@ export default class SyncEngine extends Plugin {
 			data: new Uint8Array(),
 			created: Date.now(),
 		};
-		await doc.applyChanges(update.changes, row, (error) => {
+		await doc.applyChanges(changes, row, (error) => {
 			log.error("failed to enqueue editor Yjs update", { path: pathID, mutationId: row.mutationId, ...errorContext(error) });
 			new Notice(`Sync outbox write failed: ${error.message}`);
-		}, update.startState.doc.toString(), update.state.doc.toString());
+		}, startDoc, endDoc);
 		log.debug("queued editor Yjs update", { path: pathID, mutationId: row.mutationId });
 		this.syncClient.wakeSoon();
 	}
@@ -274,7 +385,7 @@ export default class SyncEngine extends Plugin {
 			await this.yjsStateStore.put(pathID, initialState);
 			log.debug("seeded Yjs state for open document", { path: pathID, chars: initialContent.length });
 		}
-		const dsync = new DocSync(this.db, this.yjsStateStore, pathID, initialState);
+		const dsync = new DocSync(this.db, this.yjsStateStore, pathID, initialState, this.yjsStateCoalescer ?? undefined);
 		this.docs.set(pathID, dsync);
 		log.debug("created DocSync", { path: pathID });
 		return dsync;
@@ -321,9 +432,15 @@ export default class SyncEngine extends Plugin {
 		}
 		this.configDirPollerStarted = true;
 		void this.scanConfigDirForChanges("baseline");
-		this.registerInterval(window.setInterval(() => {
+		const flags = this.perfFlags();
+		if (Platform.isMobile && flags.mobileConfigEventsOnly) {
+			return;
+		}
+		const intervalMs = Platform.isMobile ? flags.pollIntervalMs : CONFIG_DIR_POLL_MS_DESKTOP;
+		this.configDirPollInterval = window.setInterval(() => {
 			void this.scanConfigDirForChanges("enqueue");
-		}, CONFIG_DIR_POLL_MS));
+		}, intervalMs);
+		this.registerInterval(this.configDirPollInterval);
 	}
 
 	private async scanConfigDirForChanges(mode: ConfigDirScanMode): Promise<void> {
@@ -384,7 +501,11 @@ export default class SyncEngine extends Plugin {
 			return;
 		}
 		this.yjsIndexerStarted = true;
-		this.yjsIndexer.start();
+		if (this.perfFlags().lazyDesktopIndexer) {
+			this.yjsIndexer.startLazy();
+		} else {
+			this.yjsIndexer.start();
+		}
 	}
 
 	private async enqueueLocalPathDelete(path: string): Promise<void> {
@@ -424,7 +545,7 @@ export default class SyncEngine extends Plugin {
 
 	private async pruneClosedDoc(path: Path, doc: DocSync): Promise<void> {
 		try {
-			await doc.persistState();
+			await doc.flushPersistedState();
 		} catch (error) {
 			log.error("failed to persist closed Yjs doc", { path, ...errorContext(error) });
 			return;
@@ -448,6 +569,7 @@ export default class SyncEngine extends Plugin {
 	}
 
 	private async applyRemoteYjsContentToOpenEditors(path: Path, content: string): Promise<boolean> {
+		this.markSyncTouch(path);
 		let applied = false;
 		for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
 			const view = leaf.view;
@@ -633,6 +755,11 @@ export default class SyncEngine extends Plugin {
 			window.clearTimeout(timer);
 		}
 		this.pendingFileTimers.clear();
+		for (const timer of this.editorBurstTimers.values()) {
+			window.clearTimeout(timer);
+		}
+		this.editorBurstTimers.clear();
+		void this.flushAllYjsState();
 		this.syncClient?.stop();
 		this.yjsIndexer?.stop();
 		void this.db.close().catch(error => {
@@ -641,7 +768,12 @@ export default class SyncEngine extends Plugin {
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData() as Partial<SyncEngineSettings>);
+		const loaded = await this.loadData() as Partial<SyncEngineSettings> | null;
+		this.settings = {
+			...DEFAULT_SETTINGS,
+			...loaded,
+			perfFlags: mergeSyncPerfFlags(loaded?.perfFlags, Platform.isMobile),
+		};
 		if (!this.settings.clientId.trim()) {
 			this.settings = {
 				...this.settings,
