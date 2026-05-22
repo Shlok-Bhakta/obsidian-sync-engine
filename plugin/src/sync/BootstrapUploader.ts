@@ -105,6 +105,13 @@ export class BootstrapUploader {
             this.reportProgress("building", "Collecting folders", processed, paths.length);
         }
 
+        const blobUploads: {
+            entry: SnapshotPath;
+            contentBytes: Uint8Array;
+            contentSha256: string;
+            base: SyncMutation;
+        }[] = [];
+
         processed = 0;
         for (const entry of paths) {
             if (entry.isFolder) {
@@ -152,12 +159,7 @@ export class BootstrapUploader {
                 created,
             };
             if (contentBytes.byteLength > INLINE_BYTES_LIMIT) {
-                this.reportProgress("uploading", `Uploading ${entry.path}`, processed, paths.length);
-                await this.blobClient.upload(bootstrapId, entry.path, contentBytes, contentSha256);
-                changes.push({
-                    ...base,
-                    storageKind: "lo",
-                });
+                blobUploads.push({ entry, contentBytes, contentSha256, base });
             } else {
                 changes.push({
                     ...base,
@@ -169,7 +171,41 @@ export class BootstrapUploader {
             this.reportProgress("building", `Prepared ${entry.path}`, processed, paths.length);
         }
 
+        await this.uploadBootstrapBlobs(bootstrapId, blobUploads, changes, paths.length);
+
         return changes;
+    }
+
+    private async uploadBootstrapBlobs(
+        bootstrapId: string,
+        uploads: {
+            entry: SnapshotPath;
+            contentBytes: Uint8Array;
+            contentSha256: string;
+            base: SyncMutation;
+        }[],
+        changes: SyncMutation[],
+        totalPaths: number,
+    ): Promise<void> {
+        const CONCURRENCY = 3;
+        let index = 0;
+        let completed = 0;
+        const worker = async () => {
+            while (index < uploads.length) {
+                const current = uploads[index++];
+                if (!current) {
+                    continue;
+                }
+                this.reportProgress("uploading", `Uploading ${current.entry.path}`, completed, totalPaths);
+                await this.blobClient.upload(bootstrapId, current.entry.path, current.contentBytes, current.contentSha256);
+                changes.push({
+                    ...current.base,
+                    storageKind: "lo",
+                });
+                completed++;
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uploads.length) }, () => worker()));
     }
 
     private async listSnapshotPaths(): Promise<SnapshotPath[]> {

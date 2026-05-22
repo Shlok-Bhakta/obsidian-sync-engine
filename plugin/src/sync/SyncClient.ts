@@ -1,7 +1,7 @@
-import { App, Notice, TFile, TFolder, normalizePath } from "obsidian";
+import { App, Notice, Platform, TFile, TFolder, normalizePath } from "obsidian";
 import * as Y from "yjs";
 import { OutboxSegment, OutboxStore } from "db/db";
-import { BootstrapStatus, opType, ServerChange, SyncMutation, wsPacket } from "../../../shared/types";
+import { BootstrapStatus, DocSyncResult, opType, ServerChange, SyncMutation, wsPacket } from "../../../shared/types";
 import { decodePacket, encodePacket, encodeUpdateBatchJsonl, PROTOCOL_VERSION } from "../../../shared/protocol";
 import { docStateFromContent, MARKDOWN_FIELD } from "../../../shared/yjsSeed";
 import { buildUploadFromSyncedDoc, shouldApplyDocSyncCatchUp } from "../../../shared/yjsUpload";
@@ -16,8 +16,12 @@ import { YjsApplicator } from "./YjsApplicator";
 import { errorContext, Logger } from "../../../shared/logger";
 import { log as rootLog } from "../logger";
 import { readSocketMessage, waitForPacket, withTimeout } from "./SocketRequest";
+import { SyncSession } from "./SyncSession";
+import { mergeSyncPerfFlags, type SyncPerfFlags } from "../syncPerfFlags";
+import { bytesToBase64 } from "../../../shared/protocol";
 
 const FLUSH_DELAY_MS = 25;
+const SNAPSHOT_PAGE_SIZE = 75;
 const EMPTY_BACKOFF_MS = 25;
 const ERROR_BACKOFF_MS = 2000;
 const IDLE_EMPTY_SEGMENTS = 40;
@@ -92,14 +96,20 @@ export class SyncClient {
     private authenticated = false;
     private authPromise: Promise<WebSocket> | null = null;
     private startupSyncPromise: Promise<void> | null = null;
-    private startupSynced = false;
+    private readonly session = new SyncSession();
+    private perfFlags: SyncPerfFlags = mergeSyncPerfFlags();
+    private syncDirty = true;
+    private backgroundPaused = false;
+    private startupSyncCountThisLoad = 0;
+    private docSyncVectorCache = new Map<string, { localVectorB64: string; result: DocSyncResult }>();
+    private snapshotCheckpoint: { targetRevision: string; cursor: number } | null = null;
     private applyingRemote = false;
     private failedConnectAttempts = 0;
     private nextConnectAt = 0;
     private blobClient: BlobClient;
     private readonly log: Logger;
     private livePushPromise: Promise<void> = Promise.resolve();
-    private livePushBacklog: Extract<wsPacket, { type: opType.ChangeBatch | opType.SnapshotReset }>[] = [];
+    private livePushBacklog: Extract<wsPacket, { type: opType.ChangeBatch | opType.SnapshotReset | opType.SnapshotPage }>[] = [];
     private refreshAuthPromise: Promise<string> | null = null;
     private catchUpPromise: Promise<void> | null = null;
     private pendingPullResponses = 0;
@@ -126,6 +136,7 @@ export class SyncClient {
         private readonly flushOpenYjsChanges: (path: string) => Promise<void> = async () => {},
         private readonly pluginId = "obsidian-sync-engine",
     ) {
+        this.perfFlags = mergeSyncPerfFlags(settings.perfFlags, Platform.isMobile);
         this.serverUrl = toWebSocketUrl(settings.backendUrl);
         this.clientId = settings.clientId;
         this.clientKey = settings.clientKey;
@@ -180,19 +191,80 @@ export class SyncClient {
         this.log.info("sync client starting", {
             serverUrl: this.serverUrl,
             lastPulledRevision: this.lastPulledRevision,
+            perfProfile: this.perfFlags,
+            deferStartupSyncMs: this.perfFlags.deferStartupSyncMs,
         });
-        this.connectSoon();
+        const deferMs = this.perfFlags.deferStartupSyncMs;
+        if (deferMs > 0) {
+            this.log.info("deferring startup sync", { deferMs });
+            window.setTimeout(() => {
+                if (!this.stopped) {
+                    this.connectSoon();
+                }
+            }, deferMs);
+        } else {
+            this.connectSoon();
+        }
         this.pollInterval = window.setInterval(() => {
-            if (this.startupSynced) {
+            if (this.backgroundPaused) {
+                return;
+            }
+            if (this.session.isReady()) {
+                if (this.perfFlags.pollOnlyWhenDirty && !this.syncDirty) {
+                    return;
+                }
                 void this.catchUpToServer().catch(error => {
                     this.log.warn("periodic sync catch-up failed", errorContext(error));
-                    this.closeSocket();
-                    this.connectSoon();
+                    void this.reconnectCatchUp().catch(inner => {
+                        this.log.warn("reconnect catch-up failed after periodic error", errorContext(inner));
+                    });
                 });
                 return;
             }
             this.connectSoon();
-        }, 5000);
+        }, this.perfFlags.pollIntervalMs);
+    }
+
+    pauseBackgroundWork(): void {
+        this.backgroundPaused = true;
+        if (this.flushTimer !== null) {
+            window.clearTimeout(this.flushTimer);
+            this.flushTimer = null;
+        }
+    }
+
+    resumeBackgroundWork(): void {
+        if (!this.backgroundPaused) {
+            return;
+        }
+        this.backgroundPaused = false;
+        this.syncDirty = true;
+        if (this.session.isReady()) {
+            void this.reconnectCatchUp();
+        } else {
+            this.connectSoon();
+        }
+    }
+
+    private getFlushDelayMs(): number {
+        return this.perfFlags.flushDelayMs;
+    }
+
+    private isSessionReady(): boolean {
+        return this.session.isReady();
+    }
+
+    /** @deprecated Tests and legacy callers — prefer session.isReady() */
+    get startupSynced(): boolean {
+        return this.session.isReady();
+    }
+
+    set startupSynced(value: boolean) {
+        if (value) {
+            this.session.markReady();
+        } else {
+            this.session.resetSession();
+        }
     }
 
     stop(): void {
@@ -237,10 +309,11 @@ export class SyncClient {
             });
             this.serverUrl = nextUrl;
             this.startupSyncPromise = null;
-            this.startupSynced = false;
+            this.session.resetSession();
             this.recordConnectionSuccess();
-            this.closeSocket();
+            this.closeSocket({ resetSession: true });
         }
+        this.perfFlags = mergeSyncPerfFlags(settings.perfFlags, Platform.isMobile);
         this.connectSoon();
     }
 
@@ -267,7 +340,11 @@ export class SyncClient {
     }
 
     connectSoon(): void {
-        if (this.stopped || this.startupSyncPromise || this.startupSynced) {
+        if (this.stopped || this.startupSyncPromise) {
+            return;
+        }
+        if (this.session.isReady()) {
+            void this.reconnectCatchUp();
             return;
         }
         if (Date.now() < this.nextConnectAt) {
@@ -277,18 +354,40 @@ export class SyncClient {
         this.startupSyncPromise = this.runStartupSync()
             .catch(error => {
                 this.recordConnectionFailure(error);
-                this.closeSocket();
+                this.closeSocket({ resetSession: true });
             })
             .finally(() => {
                 this.startupSyncPromise = null;
-                if (this.startupSynced) {
+                if (this.session.isReady()) {
                     this.wakeSoon();
                 }
             });
     }
 
+    private async reconnectCatchUp(): Promise<void> {
+        if (this.stopped || this.startupSyncPromise || !this.session.isReady()) {
+            return;
+        }
+        if (Date.now() < this.nextConnectAt) {
+            return;
+        }
+        try {
+            await this.catchUpToServer();
+            this.recordConnectionSuccess();
+            this.wakeSoon();
+        } catch (error) {
+            this.recordConnectionFailure(error);
+            this.closeSocket();
+            const action = this.session.onTransportLost(this.perfFlags);
+            if (action === "startup") {
+                this.connectSoon();
+            }
+        }
+    }
+
     wakeSoon(): void {
-        if (this.stopped || this.startupSyncPromise || !this.startupSynced) {
+        this.syncDirty = true;
+        if (this.stopped || this.startupSyncPromise || !this.session.isReady() || this.backgroundPaused) {
             return;
         }
         if (this.flushTimer !== null) {
@@ -298,11 +397,11 @@ export class SyncClient {
         this.flushTimer = window.setTimeout(() => {
             this.flushTimer = null;
             void this.drainOutbox();
-        }, FLUSH_DELAY_MS);
+        }, this.getFlushDelayMs());
     }
 
     async drainOutbox(): Promise<void> {
-        if (this.draining || this.stopped || this.startupSyncPromise || !this.startupSynced) {
+        if (this.draining || this.stopped || this.startupSyncPromise || !this.session.isReady() || this.backgroundPaused) {
             return;
         }
 
@@ -310,21 +409,24 @@ export class SyncClient {
         this.log.debug("outbox drain starting");
         try {
             let emptyCount = 0;
-            while (!this.stopped && this.startupSynced) {
+            while (!this.stopped && this.session.isReady() && !this.backgroundPaused) {
                 let segment: OutboxSegment | null = null;
                 try {
                     await this.livePushPromise.catch(() => {});
-                    if (this.stopped || !this.startupSynced) {
+                    if (this.stopped || !this.session.isReady()) {
                         return;
                     }
                     segment = await this.outbox.claimNextSegment(true);
                     if (!segment) {
                         emptyCount++;
                         if (emptyCount >= IDLE_EMPTY_SEGMENTS) {
+                            if (!(await this.outbox.hasPendingChanges())) {
+                                this.syncDirty = false;
+                            }
                             return;
                         }
                         await sleep(EMPTY_BACKOFF_MS);
-                        if (this.stopped || !this.startupSynced) {
+                        if (this.stopped || !this.session.isReady()) {
                             return;
                         }
                         continue;
@@ -348,9 +450,10 @@ export class SyncClient {
                     }
                     this.closeSocket();
                     await sleep(ERROR_BACKOFF_MS);
-                    if (!this.startupSynced) {
+                    if (!this.session.isReady()) {
                         return;
                     }
+                    void this.reconnectCatchUp();
                 }
             }
         } finally {
@@ -360,12 +463,12 @@ export class SyncClient {
     }
 
     private async ensureStartupSynced(): Promise<void> {
-        if (this.startupSynced) {
+        if (this.session.isReady()) {
             return;
         }
         if (this.startupSyncPromise) {
             await this.startupSyncPromise;
-            if (this.startupSynced) {
+            if (this.session.isReady()) {
                 return;
             }
         }
@@ -373,51 +476,22 @@ export class SyncClient {
     }
 
     private async runStartupSync(): Promise<void> {
+        this.startupSyncCountThisLoad++;
+        if (this.session.exceededStartupBudget(2)) {
+            this.log.error("startup sync invoked too many times this session", {
+                count: this.startupSyncCountThisLoad,
+            });
+            new Notice("Sync keeps restarting; check connection or use Reset sync in settings.");
+        }
+        this.session.recordStartupSyncBegin();
         this.log.info("startup sync beginning", { lastPulledRevision: this.lastPulledRevision });
         const openWs = await this.ensureAuthenticatedSocket();
         await this.flushPendingOutboxForStartup();
         const pullResponse = await this.pullSince(openWs, this.lastPulledRevision);
-
-        if (pullResponse.type === opType.InitRequired) {
-            this.log.info("server requires bootstrap upload", { serverRevision: pullResponse.serverRevision });
-            const revision = await this.bootstrapUploader.uploadAuthoritativeSnapshot();
-            await this.persistLastPulledRevision(revision);
-        } else if (pullResponse.type === opType.ChangeBatch) {
-            this.log.info("startup pull returned change batch", {
-                fromRevision: pullResponse.fromRevision,
-                serverRevision: pullResponse.serverRevision,
-                changes: pullResponse.changes.length,
-                operations: summarizeServerChanges(pullResponse.changes),
-            });
-            await this.applyChangeBatch(pullResponse);
-        } else if (pullResponse.type === opType.SnapshotReset) {
-            if (BigInt(pullResponse.targetRevision) <= BigInt(this.lastPulledRevision)) {
-                this.log.info("startup pull snapshot already applied", {
-                    targetRevision: pullResponse.targetRevision,
-                    lastPulledRevision: this.lastPulledRevision,
-                });
-            } else {
-                this.log.warn("startup pull returned snapshot reset", {
-                    targetRevision: pullResponse.targetRevision,
-                    files: pullResponse.files.length,
-                });
-                if (await this.shouldUploadFirstSyncOverSnapshot(pullResponse)) {
-                    this.log.warn("first sync snapshot is missing local files; replacing server with bootstrap snapshot", {
-                        targetRevision: pullResponse.targetRevision,
-                        files: pullResponse.files.length,
-                    });
-                    const revision = await this.bootstrapUploader.uploadAuthoritativeSnapshot();
-                    await this.persistLastPulledRevision(revision);
-                    new Notice("Sync completed first sync by uploading this vault snapshot");
-                } else {
-                    await this.applySnapshotReset(pullResponse);
-                }
-            }
-        } else {
-            throw new Error(`Unexpected pull response: ${pullResponse.type}`);
-        }
+        await this.consumePullResponse(openWs, pullResponse);
         await this.catchUpToServer(openWs);
-        this.startupSynced = true;
+        this.session.markReady();
+        this.docSyncVectorCache.clear();
         this.recordConnectionSuccess();
         this.drainLivePushBacklog();
         await this.livePushPromise.catch(() => {});
@@ -476,11 +550,8 @@ export class SyncClient {
                     return;
                 }
                 await this.applyChangeBatch(packet);
-            } else if (packet.type === opType.SnapshotReset) {
-                if (BigInt(packet.targetRevision) <= BigInt(this.lastPulledRevision)) {
-                    return;
-                }
-                await this.applySnapshotReset(packet);
+            } else if (packet.type === opType.SnapshotReset || packet.type === opType.SnapshotPage) {
+                await this.applySnapshotFromPull(ws, before, packet);
             } else {
                 throw new Error(`Unexpected pull response: ${packet.type}`);
             }
@@ -651,10 +722,14 @@ export class SyncClient {
     }
 
     private async shouldUploadFirstSyncOverSnapshot(packet: Extract<wsPacket, { type: opType.SnapshotReset }>): Promise<boolean> {
+        const snapshotPaths = new Set(packet.files.map(file => normalizePath(file.path)));
+        return this.shouldUploadFirstSyncOverSnapshotPaths(snapshotPaths);
+    }
+
+    private async shouldUploadFirstSyncOverSnapshotPaths(snapshotPaths: Set<string>): Promise<boolean> {
         if (this.lastPulledRevision !== "0") {
             return false;
         }
-        const snapshotPaths = new Set(packet.files.map(file => normalizePath(file.path)));
         const localPaths = await this.listSnapshotPaths();
         return localPaths.some(entry => {
             const path = normalizePath(entry.path);
@@ -724,6 +799,209 @@ export class SyncClient {
         await this.persistLastPulledRevision(appliedRevision);
     }
 
+    private async consumePullResponse(ws: WebSocket, pullResponse: wsPacket): Promise<void> {
+        if (pullResponse.type === opType.InitRequired) {
+            if (Platform.isMobile && this.perfFlags.skipFirstSyncBootstrapUpload) {
+                this.log.warn("mobile skipping empty-server bootstrap upload", {
+                    serverRevision: pullResponse.serverRevision,
+                });
+                new Notice("Sync server is empty. Open this vault on desktop once to seed sync, then reopen on mobile.");
+                throw new Error("Mobile deferred empty-server bootstrap (use desktop to seed)");
+            }
+            this.log.info("server requires bootstrap upload", { serverRevision: pullResponse.serverRevision });
+            const revision = await this.bootstrapUploader.uploadAuthoritativeSnapshot();
+            await this.persistLastPulledRevision(revision);
+            return;
+        }
+        if (pullResponse.type === opType.ChangeBatch) {
+            this.log.info("startup pull returned change batch", {
+                fromRevision: pullResponse.fromRevision,
+                serverRevision: pullResponse.serverRevision,
+                changes: pullResponse.changes.length,
+                operations: summarizeServerChanges(pullResponse.changes),
+            });
+            await this.applyChangeBatch(pullResponse);
+            return;
+        }
+        if (pullResponse.type === opType.SnapshotReset || pullResponse.type === opType.SnapshotPage) {
+            if (pullResponse.type === opType.SnapshotReset) {
+                if (BigInt(pullResponse.targetRevision) <= BigInt(this.lastPulledRevision)) {
+                    this.log.info("startup pull snapshot already applied", {
+                        targetRevision: pullResponse.targetRevision,
+                        lastPulledRevision: this.lastPulledRevision,
+                    });
+                    return;
+                }
+                this.log.warn("startup pull returned snapshot reset", {
+                    targetRevision: pullResponse.targetRevision,
+                    files: pullResponse.files.length,
+                });
+                if (await this.shouldUploadFirstSyncOverSnapshot(pullResponse)) {
+                    await this.uploadFirstSyncBootstrap(pullResponse);
+                } else {
+                    await this.applySnapshotReset(pullResponse);
+                }
+                return;
+            }
+            if (this.perfFlags.skipFirstSyncBootstrapUpload) {
+                await this.applySnapshotFromPull(ws, this.lastPulledRevision, pullResponse);
+                return;
+            }
+            const { targetRevision, fileCount, snapshotPaths } = await this.collectSnapshotPageMeta(
+                ws,
+                this.lastPulledRevision,
+                pullResponse,
+            );
+            if (BigInt(targetRevision) <= BigInt(this.lastPulledRevision)) {
+                this.log.info("startup pull snapshot already applied", {
+                    targetRevision,
+                    lastPulledRevision: this.lastPulledRevision,
+                });
+                return;
+            }
+            this.log.warn("startup pull returned snapshot pages", {
+                targetRevision,
+                files: fileCount,
+            });
+            if (await this.shouldUploadFirstSyncOverSnapshotPaths(snapshotPaths)) {
+                await this.uploadFirstSyncBootstrap({ type: opType.SnapshotReset, targetRevision, files: [] });
+            } else {
+                await this.applySnapshotFromPull(ws, this.lastPulledRevision, pullResponse);
+            }
+            return;
+        }
+        throw new Error(`Unexpected pull response: ${pullResponse.type}`);
+    }
+
+    private async collectSnapshotPageMeta(
+        ws: WebSocket,
+        revision: string,
+        first: Extract<wsPacket, { type: opType.SnapshotPage }>,
+    ): Promise<{ targetRevision: string; fileCount: number; snapshotPaths: Set<string> }> {
+        const snapshotPaths = new Set<string>();
+        let fileCount = 0;
+        let targetRevision = first.targetRevision;
+        let cursor = first.cursor;
+        let page: Extract<wsPacket, { type: opType.SnapshotPage }> = first;
+        while (true) {
+            for (const file of page.files) {
+                snapshotPaths.add(normalizePath(file.path));
+            }
+            fileCount += page.files.length;
+            if (!page.hasMore) {
+                this.snapshotCheckpoint = null;
+                break;
+            }
+            this.snapshotCheckpoint = { targetRevision, cursor };
+            const next = await this.pullSince(ws, revision, cursor);
+            if (next.type !== opType.SnapshotPage) {
+                throw new Error(`Expected SnapshotPage, got ${next.type}`);
+            }
+            page = next;
+            targetRevision = page.targetRevision;
+            cursor = page.cursor;
+        }
+        return { targetRevision, fileCount, snapshotPaths };
+    }
+
+    /** Apply snapshot pages as they arrive instead of holding the full vault in memory. */
+    private async applySnapshotFromPull(
+        ws: WebSocket,
+        revision: string,
+        first: Extract<wsPacket, { type: opType.SnapshotReset | opType.SnapshotPage }>,
+    ): Promise<void> {
+        if (first.type === opType.SnapshotReset) {
+            await this.applySnapshotReset(first);
+            return;
+        }
+        if (BigInt(first.targetRevision) <= BigInt(this.lastPulledRevision)) {
+            return;
+        }
+        const snapshotPaths = new Set<string>();
+        let targetRevision = first.targetRevision;
+        let cursor = first.cursor;
+        let page: Extract<wsPacket, { type: opType.SnapshotPage }> = first;
+        let applied = 0;
+        while (true) {
+            for (const file of page.files) {
+                snapshotPaths.add(normalizePath(file.path));
+            }
+            await this.applyServerChanges(page.files);
+            applied += page.files.length;
+            if (!page.hasMore) {
+                this.snapshotCheckpoint = null;
+                targetRevision = page.targetRevision;
+                break;
+            }
+            this.snapshotCheckpoint = { targetRevision, cursor };
+            const next = await this.pullSince(ws, revision, cursor);
+            if (next.type !== opType.SnapshotPage) {
+                throw new Error(`Expected SnapshotPage, got ${next.type}`);
+            }
+            page = next;
+            targetRevision = page.targetRevision;
+            cursor = page.cursor;
+        }
+        await this.finalizeSnapshotReset(snapshotPaths, targetRevision, applied);
+    }
+
+    private async finalizeSnapshotReset(
+        snapshotPaths: Set<string>,
+        targetRevision: string,
+        appliedFiles: number,
+    ): Promise<void> {
+        if (BigInt(targetRevision) <= BigInt(this.lastPulledRevision)) {
+            return;
+        }
+        const toDelete = [...this.app.vault.getFiles()]
+            .filter(file => shouldSyncPath(file.path, this.app.vault.configDir, this.pluginId) && !snapshotPaths.has(normalizePath(file.path)));
+        const hasPendingChanges = await this.outbox.hasPendingChanges();
+        const isFirstSync = this.lastPulledRevision === "0";
+        this.log.warn("finalizing snapshot reset", {
+            targetRevision,
+            appliedFiles,
+            localFilesMissingFromSnapshot: toDelete.length,
+            hasPendingChanges,
+        });
+        if (toDelete.length > 0 && (hasPendingChanges || isFirstSync)) {
+            const reason = isFirstSync ? "during first sync" : "while pending changes upload";
+            new Notice(`Sync snapshot reset: preserving ${toDelete.length} local file(s) ${reason}`);
+            this.log.warn("preserved local files missing from snapshot", {
+                targetRevision,
+                files: toDelete.length,
+                reason,
+            });
+        } else if (toDelete.length > 0) {
+            new Notice(`Sync snapshot reset: removing ${toDelete.length} local file(s) not on server`);
+            await this.deletePathsMissingFromSnapshot(snapshotPaths);
+        }
+        await this.persistLastPulledRevision(targetRevision);
+    }
+
+    private async uploadFirstSyncBootstrap(
+        snapshot: Extract<wsPacket, { type: opType.SnapshotReset }>,
+    ): Promise<void> {
+        if (this.perfFlags.skipFirstSyncBootstrapUpload) {
+            this.log.warn("skipping full-vault bootstrap upload; applying server snapshot instead", {
+                targetRevision: snapshot.targetRevision,
+                files: snapshot.files.length,
+            });
+            if (snapshot.files.length > 0) {
+                await this.applySnapshotReset(snapshot);
+            } else {
+                new Notice("Sync: local-only files kept; upload from desktop to replace server snapshot if needed.");
+            }
+            return;
+        }
+        this.log.warn("first sync snapshot is missing local files; replacing server with bootstrap snapshot", {
+            targetRevision: snapshot.targetRevision,
+            files: snapshot.files.length,
+        });
+        const revision = await this.bootstrapUploader.uploadAuthoritativeSnapshot();
+        await this.persistLastPulledRevision(revision);
+        new Notice("Sync completed first sync by uploading this vault snapshot");
+    }
+
     private async applySnapshotReset(packet: Extract<wsPacket, { type: opType.SnapshotReset }>): Promise<void> {
         if (BigInt(packet.targetRevision) <= BigInt(this.lastPulledRevision)) {
             this.log.debug("skipping snapshot reset; revision already current", {
@@ -733,35 +1011,15 @@ export class SyncClient {
             return;
         }
         const snapshotPaths = new Set(packet.files.map(file => normalizePath(file.path)));
-        const toDelete = [...this.app.vault.getFiles()]
-            .filter(file => shouldSyncPath(file.path, this.app.vault.configDir, this.pluginId) && !snapshotPaths.has(normalizePath(file.path)));
-        const hasPendingChanges = await this.outbox.hasPendingChanges();
-        this.log.warn("applying snapshot reset", {
-            targetRevision: packet.targetRevision,
-            files: packet.files.length,
-            localFilesMissingFromSnapshot: toDelete.length,
-            hasPendingChanges,
-        });
-        const isFirstSync = this.lastPulledRevision === "0";
-        if (toDelete.length > 0 && (hasPendingChanges || isFirstSync)) {
-            const reason = isFirstSync ? "during first sync" : "while pending changes upload";
-            new Notice(`Sync snapshot reset: preserving ${toDelete.length} local file(s) ${reason}`);
-            this.log.warn("preserved local files missing from snapshot", {
-                targetRevision: packet.targetRevision,
-                files: toDelete.length,
-                reason,
-            });
-        } else if (toDelete.length > 0) {
-            new Notice(`Sync snapshot reset: removing ${toDelete.length} local file(s) not on server`);
-            await this.deletePathsMissingFromSnapshot(snapshotPaths);
-        }
         await this.applyServerChanges(packet.files);
-        await this.persistLastPulledRevision(packet.targetRevision);
+        await this.finalizeSnapshotReset(snapshotPaths, packet.targetRevision, packet.files.length);
     }
 
     private async applyServerChanges(changes: ServerChange[]): Promise<void> {
         this.applyingRemote = true;
+        const yieldEvery = this.perfFlags.mobileApplyYieldEvery;
         try {
+            let applied = 0;
             for (const change of changes) {
                 if (
                     !shouldSyncPath(change.path, this.app.vault.configDir, this.pluginId) ||
@@ -804,8 +1062,8 @@ export class SyncClient {
                             appliedBytes = change.contentBytes;
                             await this.vaultMutator.upsertBinaryFile(change.path, change.contentBytes);
                         } else if (change.isYjs) {
-                            const content = change.content ?? "";
-                            await this.yjsApplicator.applyState(change.path, change.yjsState ?? docStateFromContent(content, Y));
+                            const state = change.yjsState ?? docStateFromContent(change.content ?? "", Y);
+                            await this.yjsApplicator.applyState(change.path, state);
                         } else {
                             const content = change.content ?? "";
                             appliedBytes = new TextEncoder().encode(content);
@@ -826,6 +1084,10 @@ export class SyncClient {
                         }
                     }
                 });
+                applied++;
+                if (yieldEvery > 0 && applied % yieldEvery === 0) {
+                    await sleep(0);
+                }
             }
         } finally {
             this.applyingRemote = false;
@@ -905,20 +1167,48 @@ export class SyncClient {
             }
 
             try {
-                const ack = await this.requestDocSync(
-                    ws,
-                    resolved.map(entry => ({
-                        path: entry.path,
-                        stateVector: entry.stateVector,
-                        content: entry.doc.getText(MARKDOWN_FIELD).toJSON(),
-                    })),
-                );
-                this.log.debug("received DocSync ack", {
-                    segmentId: segment.id,
-                    paths: ack.paths.map(path => path.path),
-                });
+                const cachedByPath = new Map<string, DocSyncResult>();
+                const needDocSync: typeof resolved = [];
                 for (const entry of resolved) {
-                    const syncResult = ack.paths.find(result => result.path === entry.path);
+                    const vectorB64 = bytesToBase64(entry.stateVector);
+                    const cached = this.perfFlags.docSyncCache
+                        ? this.docSyncVectorCache.get(entry.path)
+                        : undefined;
+                    if (cached && cached.localVectorB64 === vectorB64) {
+                        cachedByPath.set(entry.path, cached.result);
+                        continue;
+                    }
+                    needDocSync.push(entry);
+                }
+                if (needDocSync.length > 0) {
+                    const ack = await this.requestDocSync(
+                        ws,
+                        needDocSync.map(entry => ({
+                            path: entry.path,
+                            stateVector: entry.stateVector,
+                            content: entry.doc.getText(MARKDOWN_FIELD).toJSON(),
+                        })),
+                    );
+                    this.log.debug("received DocSync ack", {
+                        segmentId: segment.id,
+                        paths: ack.paths.map(path => path.path),
+                    });
+                    for (const syncResult of ack.paths) {
+                        const entry = needDocSync.find(item => item.path === syncResult.path);
+                        if (!entry) {
+                            continue;
+                        }
+                        if (this.perfFlags.docSyncCache) {
+                            this.docSyncVectorCache.set(syncResult.path, {
+                                localVectorB64: bytesToBase64(entry.stateVector),
+                                result: syncResult,
+                            });
+                        }
+                        cachedByPath.set(syncResult.path, syncResult);
+                    }
+                }
+                for (const entry of resolved) {
+                    const syncResult = cachedByPath.get(entry.path);
                     if (!syncResult) {
                         throw new Error(`DocSyncAck missing path ${entry.path}`);
                     }
@@ -1139,7 +1429,7 @@ export class SyncClient {
         }
         this.refreshAuthPromise = (async () => {
             this.log.warn("refreshing blob auth after unauthorized response");
-            const wasStartupSynced = this.startupSynced;
+            const wasReady = this.session.isReady();
             const inStartupSync = this.startupSyncPromise !== null;
             if (inStartupSync) {
                 if (this.authenticated) {
@@ -1151,7 +1441,9 @@ export class SyncClient {
                 await this.ensureAuthenticatedSocket();
                 await this.catchUpToServer();
             }
-            this.startupSynced = wasStartupSynced;
+            if (wasReady) {
+                this.session.markReady();
+            }
             return this.clientKey;
         })().finally(() => {
             this.refreshAuthPromise = null;
@@ -1178,7 +1470,7 @@ export class SyncClient {
         return url.toString().replace(/\/$/, "");
     }
 
-    private async pullSince(ws: WebSocket, revision: string): Promise<wsPacket> {
+    private async pullSince(ws: WebSocket, revision: string, snapshotCursor?: number): Promise<wsPacket> {
         this.pendingPullResponses++;
         try {
             const response = withTimeout(
@@ -1186,7 +1478,11 @@ export class SyncClient {
                 WS_WAIT_TIMEOUT_MS,
                 "Timed out waiting for pull response",
             );
-            ws.send(encodePacket({ type: opType.PullSince, revision }));
+            ws.send(encodePacket({
+                type: opType.PullSince,
+                revision,
+                ...(snapshotCursor !== undefined ? { snapshotCursor } : {}),
+            }));
             return await response;
         } finally {
             this.pendingPullResponses--;
@@ -1211,8 +1507,12 @@ export class SyncClient {
             if (this.ws === nextWs) {
                 this.ws = null;
                 this.authenticated = false;
-                this.startupSynced = false;
-                this.connectSoon();
+                const action = this.session.onTransportLost(this.perfFlags);
+                if (action === "catchup") {
+                    void this.reconnectCatchUp();
+                } else {
+                    this.connectSoon();
+                }
             }
             this.log.debug("websocket closed");
         });
@@ -1223,7 +1523,7 @@ export class SyncClient {
                     this.onBootstrapStatus(msg);
                     return;
                 }
-                if (msg.type === opType.ChangeBatch || msg.type === opType.SnapshotReset) {
+                if (msg.type === opType.ChangeBatch || msg.type === opType.SnapshotReset || msg.type === opType.SnapshotPage) {
                     if (this.pendingPullResponses > 0) {
                         return;
                     }
@@ -1239,11 +1539,11 @@ export class SyncClient {
         return nextWs;
     }
 
-    private handleLivePush(packet: Extract<wsPacket, { type: opType.ChangeBatch | opType.SnapshotReset }>): void {
+    private handleLivePush(packet: Extract<wsPacket, { type: opType.ChangeBatch | opType.SnapshotReset | opType.SnapshotPage }>): void {
         if (this.stopped) {
             return;
         }
-        if (!this.startupSynced) {
+        if (!this.session.isReady()) {
             this.livePushBacklog.push(packet);
             if (this.livePushBacklog.length > 100) {
                 this.livePushBacklog.shift();
@@ -1254,7 +1554,7 @@ export class SyncClient {
         this.livePushPromise = this.livePushPromise
             .catch(() => {})
             .then(async () => {
-                if (!this.startupSynced || this.stopped) {
+                if (!this.session.isReady() || this.stopped) {
                     return;
                 }
                 if (packet.type === opType.ChangeBatch) {
@@ -1270,19 +1570,15 @@ export class SyncClient {
                     return;
                 }
 
-                if (BigInt(packet.targetRevision) <= BigInt(this.lastPulledRevision)) {
-                    return;
+                if (packet.type === opType.SnapshotReset || packet.type === opType.SnapshotPage) {
+                    const ws = await this.ensureAuthenticatedSocket();
+                    await this.applySnapshotFromPull(ws, this.lastPulledRevision, packet);
+                    this.log.info("applied live snapshot", { type: packet.type });
                 }
-                await this.applySnapshotReset(packet);
-                this.log.info("applied live snapshot reset", {
-                    targetRevision: packet.targetRevision,
-                    files: packet.files.length,
-                });
             })
             .catch(error => {
                 this.log.error("failed to apply live server push", errorContext(error));
-                this.closeSocket();
-                this.connectSoon();
+                void this.reconnectCatchUp();
             });
     }
 
@@ -1339,7 +1635,8 @@ export class SyncClient {
             accept: packet => (
                 packet.type === opType.InitRequired ||
                 packet.type === opType.ChangeBatch ||
-                packet.type === opType.SnapshotReset
+                packet.type === opType.SnapshotReset ||
+                packet.type === opType.SnapshotPage
             ) ? packet : undefined,
             closeMessage: "WebSocket closed before pull response",
             errorMessage: "WebSocket errored before pull response",
@@ -1355,10 +1652,14 @@ export class SyncClient {
         });
     }
 
-    private closeSocket(): void {
+    private closeSocket(options?: { resetSession?: boolean }): void {
+        const resetSession = options?.resetSession
+            ?? (!this.perfFlags.sessionReadyReconnect || !this.session.isReady());
+        if (resetSession) {
+            this.session.resetSession();
+        }
         this.authenticated = false;
         this.authPromise = null;
-        this.startupSynced = false;
         if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
             this.log.debug("closing websocket", { readyState: this.ws.readyState });
             this.ws.close();

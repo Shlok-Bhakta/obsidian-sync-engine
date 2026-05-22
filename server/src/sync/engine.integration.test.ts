@@ -179,7 +179,7 @@ function serverPacketPaths(packet: wsPacket): string[] {
   if (packet.type === opType.ChangeBatch) {
     return packet.changes.map(change => change.path);
   }
-  if (packet.type === opType.SnapshotReset) {
+  if (packet.type === opType.SnapshotReset || packet.type === opType.SnapshotPage) {
     return packet.files.map(change => change.path);
   }
   throw new Error(`Expected server changes, got ${packet.type}`);
@@ -1204,9 +1204,23 @@ describeIntegration("sync engine postgres integration", () => {
     expect(snapshot.files.some(file => file.storageKind === "bytea" && (file.contentBytes?.byteLength ?? 0) > 0)).toBe(true);
 
     const pull = await handlePull({ type: opType.PullSince, revision: "0" });
-    expect(pull.type).toBe(opType.SnapshotReset);
-    if (pull.type === opType.SnapshotReset) {
-      expect(pull.files).toHaveLength(snapshot.files.length);
+    expect(pull.type).toBe(opType.SnapshotPage);
+    if (pull.type === opType.SnapshotPage) {
+      let cursor = pull.cursor;
+      let pulled = [...pull.files];
+      while (pull.hasMore) {
+        const next = await handlePull({ type: opType.PullSince, revision: "0", snapshotCursor: cursor });
+        expect(next.type).toBe(opType.SnapshotPage);
+        if (next.type !== opType.SnapshotPage) {
+          break;
+        }
+        pulled.push(...next.files);
+        cursor = next.cursor;
+        if (!next.hasMore) {
+          break;
+        }
+      }
+      expect(pulled).toHaveLength(snapshot.files.length);
     }
 
     const typingPath = sample.markdownPaths.find(path => path === "Blog/Test Blog.md")
@@ -1452,13 +1466,40 @@ describeIntegration("sync engine postgres integration", () => {
 
     const revisionBeforePull = "1";
     const pull = await handlePull({ type: opType.PullSince, revision: revisionBeforePull });
-    expect(pull.type).toBe(opType.SnapshotReset);
+    expect(pull.type).toBe(opType.SnapshotPage);
 
-    if (pull.type === opType.SnapshotReset) {
+    if (pull.type === opType.SnapshotPage) {
       const file = pull.files.find(entry => entry.path === NOTE_PATH);
       expect(file?.content).toBe("v0123");
       expect(file?.yjsState?.length).toBeGreaterThan(0);
     }
+  });
+
+  it("pullSnapshotAtScale returns paginated snapshot pages", async () => {
+    for (let i = 0; i < 120; i++) {
+      await seedMarkdownFile(CLIENT_A, `bulk/note-${i}.md`, `content ${i}`);
+    }
+    const start = performance.now();
+    const files: { path: string }[] = [];
+    let cursor = 0;
+    let pages = 0;
+    while (true) {
+      const page = await handlePull({ type: opType.PullSince, revision: "0", snapshotCursor: cursor });
+      expect(page.type).toBe(opType.SnapshotPage);
+      if (page.type !== opType.SnapshotPage) {
+        break;
+      }
+      files.push(...page.files);
+      pages++;
+      if (!page.hasMore) {
+        break;
+      }
+      cursor = page.cursor;
+    }
+    const elapsed = performance.now() - start;
+    expect(files.length).toBeGreaterThanOrEqual(120);
+    expect(pages).toBeGreaterThan(1);
+    expect(elapsed).toBeLessThan(30_000);
   });
 
   it("files.yjs_state round-trips through apply and matches content", async () => {
@@ -1575,12 +1616,20 @@ describeIntegration("sync engine postgres integration", () => {
     try {
       peerA.send(updateBatch("segment-1", [mutation("notes/a.md", "first")]));
       await peerA.waitFor(packet => packet.type === opType.BatchAck && packet.segmentId === "segment-1");
-      const firstPush = await peerB.waitFor(packet => packet.type === opType.ChangeBatch || packet.type === opType.SnapshotReset);
+      const firstPush = await peerB.waitFor(packet => (
+        packet.type === opType.ChangeBatch ||
+        packet.type === opType.SnapshotReset ||
+        packet.type === opType.SnapshotPage
+      ));
       expect(serverPacketPaths(firstPush)).toEqual(["notes/a.md"]);
 
       peerA.send(updateBatch("segment-2", [mutation("notes/b.md", "second")]));
       await peerA.waitFor(packet => packet.type === opType.BatchAck && packet.segmentId === "segment-2");
-      const secondPush = await peerB.waitFor(packet => packet.type === opType.ChangeBatch || packet.type === opType.SnapshotReset);
+      const secondPush = await peerB.waitFor(packet => (
+        packet.type === opType.ChangeBatch ||
+        packet.type === opType.SnapshotReset ||
+        packet.type === opType.SnapshotPage
+      ));
 
       expect(serverPacketPaths(secondPush)).toEqual(["notes/b.md"]);
     } finally {

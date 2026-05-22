@@ -90,6 +90,7 @@ export enum opType {
     InitRequired = "InitRequired",
     ChangeBatch = "ChangeBatch",
     SnapshotReset = "SnapshotReset",
+    SnapshotPage = "SnapshotPage",
     BootstrapCreate = "BootstrapCreate",
     BootstrapStatus = "BootstrapStatus",
     Auth = "Auth",
@@ -139,6 +140,7 @@ export type wsPacket =
     | {
         type: opType.PullSince;
         revision: Revision;
+        snapshotCursor?: number;
     }
     | {
         type: opType.InitRequired;
@@ -154,6 +156,13 @@ export type wsPacket =
         type: opType.SnapshotReset;
         targetRevision: Revision;
         files: ServerChange[];
+    }
+    | {
+        type: opType.SnapshotPage;
+        targetRevision: Revision;
+        cursor: number;
+        files: ServerChange[];
+        hasMore: boolean;
     }
     | {
         type: opType.BootstrapCreate;

@@ -1,7 +1,7 @@
 import { DocSyncPath, DocSyncResult, opType, outboxData, ServerChange, SyncMutation, wsPacket } from "./types";
 import { validatePacket } from "./validate";
 
-export const PROTOCOL_VERSION: number = 6;
+export const PROTOCOL_VERSION: number = 7;
 
 type EncodedMutation = Omit<SyncMutation, "data" | "contentBytes" | "yjsState"> & {
     data?: string;
@@ -177,6 +177,12 @@ export function encodePacket(packet: wsPacket): string {
             files: packet.files.map(encodeServerChange),
         });
     }
+    if (packet.type === opType.SnapshotPage) {
+        return JSON.stringify({
+            ...packet,
+            files: packet.files.map(encodeServerChange),
+        });
+    }
     if (packet.type === opType.DocSync) {
         return JSON.stringify({
             type: packet.type,
@@ -234,6 +240,13 @@ export function decodePacket(packet: string): wsPacket {
         return validatePacket({
             ...reset,
             files: reset.files.map(decodeServerChange),
+        });
+    }
+    if (typed.type === opType.SnapshotPage) {
+        const page = data as { type: opType.SnapshotPage; targetRevision: string; cursor: number; hasMore: boolean; files: EncodedServerChange[] };
+        return validatePacket({
+            ...page,
+            files: page.files.map(decodeServerChange),
         });
     }
     if (typed.type === opType.DocSync) {

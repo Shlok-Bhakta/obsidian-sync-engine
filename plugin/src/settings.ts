@@ -1,5 +1,6 @@
 import {App, Notice, PluginSettingTab, Setting} from "obsidian";
 import SyncEngine from "./main";
+import { defaultSyncPerfFlags, mergeSyncPerfFlags, type SyncPerfFlags } from "./syncPerfFlags";
 
 export interface SyncEngineSettings {
 	backendUrl: string;
@@ -7,6 +8,7 @@ export interface SyncEngineSettings {
 	clientKey: string;
 	clientName: string;
 	lastPulledRevision: string;
+	perfFlags: SyncPerfFlags;
 }
 
 export const DEFAULT_SETTINGS: SyncEngineSettings = {
@@ -15,7 +17,8 @@ export const DEFAULT_SETTINGS: SyncEngineSettings = {
 	clientKey: 'To Be Generated',
 	clientName: 'Obsidian',
 	lastPulledRevision: '0',
-}
+	perfFlags: defaultSyncPerfFlags(false),
+};
 
 export class SyncEngineSettingTab extends PluginSettingTab {
 	plugin: SyncEngine;
@@ -26,7 +29,10 @@ export class SyncEngineSettingTab extends PluginSettingTab {
 	constructor(app: App, plugin: SyncEngine) {
 		super(app, plugin);
 		this.plugin = plugin;
-		this.pendingSettings = {...plugin.settings};
+		this.pendingSettings = {
+			...plugin.settings,
+			perfFlags: mergeSyncPerfFlags(plugin.settings.perfFlags),
+		};
 
 		this.plugin.registerDomEvent(window, "beforeunload", (event: BeforeUnloadEvent) => {
 			if (this.hasUnsavedChanges) {
@@ -138,6 +144,7 @@ export class SyncEngineSettingTab extends PluginSettingTab {
 							...this.pendingSettings,
 							clientId: this.plugin.settings.clientId,
 							lastPulledRevision: this.plugin.settings.lastPulledRevision,
+							perfFlags: mergeSyncPerfFlags(this.pendingSettings.perfFlags),
 						};
 						await this.plugin.saveSettings();
 						this.plugin.updateSyncSettings();
@@ -251,6 +258,43 @@ export class SyncEngineSettingTab extends PluginSettingTab {
 			});
 		this.unsubscribeBootstrapStatus = this.plugin.subscribeBootstrapStatus(renderBootstrapStatus);
 		renderBootstrapStatus();
+
+		containerEl.createEl("h3", { text: "Performance experiments" });
+		containerEl.createEl("p", {
+			text: "Toggles for sync perf work. Defaults match harness winners (see docs/perf-experiments.md).",
+		});
+		const perf = this.pendingSettings.perfFlags;
+		const addPerfToggle = (name: string, desc: string, key: keyof SyncPerfFlags, numeric = false) => {
+			const setting = new Setting(containerEl).setName(name).setDesc(desc);
+			if (numeric) {
+				setting.addText(text => text
+					.setValue(String(perf[key]))
+					.onChange(value => {
+						const parsed = Number.parseInt(value, 10);
+						if (!Number.isNaN(parsed)) {
+							(perf as SyncPerfFlags)[key] = parsed as never;
+							this.pendingSettings.perfFlags = { ...perf };
+							refresh();
+						}
+					}));
+			} else {
+				setting.addToggle(toggle => toggle
+					.setValue(Boolean(perf[key]))
+					.onChange(value => {
+						(perf as SyncPerfFlags)[key] = value as never;
+						this.pendingSettings.perfFlags = { ...perf };
+						refresh();
+					}));
+			}
+		};
+		addPerfToggle("Session-ready reconnect", "Avoid full startup sync on transient disconnect.", "sessionReadyReconnect");
+		addPerfToggle("Debounce editor (ms)", "Coalesce keystrokes before outbox write.", "debounceEditorMs", true);
+		addPerfToggle("Debounce Yjs state (ms)", "Coalesce .state disk writes.", "debounceStateMs", true);
+		addPerfToggle("Flush delay (ms)", "Delay before uploading outbox segment.", "flushDelayMs", true);
+		addPerfToggle("Skip indexer when doc open", "Do not re-index markdown under active editor.", "skipIndexerWhenDocOpen");
+		addPerfToggle("Poll only when dirty", "Skip periodic pull when outbox idle.", "pollOnlyWhenDirty");
+		addPerfToggle("Pause when hidden", "Pause poll/drain while app backgrounded.", "pauseWhenHidden");
+		addPerfToggle("DocSync cache", "Reuse server state vectors within WS session.", "docSyncCache");
 
 		refresh();
 	}

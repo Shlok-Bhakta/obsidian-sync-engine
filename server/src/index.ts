@@ -475,6 +475,9 @@ function revisionFromServerPacket(packet: wsPacket): string | null {
   if (packet.type === opType.SnapshotReset) {
     return packet.targetRevision;
   }
+  if (packet.type === opType.SnapshotPage) {
+    return packet.hasMore ? null : packet.targetRevision;
+  }
   return null;
 }
 
@@ -502,12 +505,24 @@ async function pushChangesToOtherClients(sender: Client, revision: string): Prom
     target.pushPromise = target.pushPromise.catch(() => {}).then(async () => {
       try {
         const fromRevision = target.lastPulledRevision;
-        const packet = await handlePull({ type: opType.PullSince, revision: fromRevision });
-        target.socket!.send(encodePacket(packet));
+        let snapshotCursor: number | undefined;
+        let packet: wsPacket;
+        do {
+          packet = await handlePull({
+            type: opType.PullSince,
+            revision: fromRevision,
+            ...(snapshotCursor !== undefined ? { snapshotCursor } : {}),
+          });
+          target.socket!.send(encodePacket(packet));
+          if (packet.type === opType.SnapshotPage) {
+            snapshotCursor = packet.cursor;
+          }
+          const pushedRevision = revisionFromServerPacket(packet);
+          if (pushedRevision && BigInt(pushedRevision) > BigInt(target.lastPulledRevision)) {
+            target.lastPulledRevision = pushedRevision;
+          }
+        } while (packet.type === opType.SnapshotPage && packet.hasMore);
         const pushedRevision = revisionFromServerPacket(packet);
-        if (pushedRevision && BigInt(pushedRevision) > BigInt(target.lastPulledRevision)) {
-          target.lastPulledRevision = pushedRevision;
-        }
         log.info("pushed changes to websocket client", {
           senderClientId: sender.clientId,
           targetClientId: target.clientId,

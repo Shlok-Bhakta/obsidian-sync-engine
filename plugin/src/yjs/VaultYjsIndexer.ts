@@ -38,6 +38,15 @@ export class VaultYjsIndexer {
         });
     }
 
+    /** Background scan: a few files per idle slice instead of blocking startup. */
+    startLazy(): void {
+        this.stopped = false;
+        log.info("Yjs indexer starting (lazy)");
+        this.scanPromise = this.scanVaultLazy().catch(error => {
+            log.error("failed to lazy-index Yjs state", errorContext(error));
+        });
+    }
+
     stop(): void {
         this.stopped = true;
         log.info("Yjs indexer stopping");
@@ -90,6 +99,28 @@ export class VaultYjsIndexer {
             }
         }
         log.info("Yjs vault scan complete", { processed });
+    }
+
+    private async scanVaultLazy(): Promise<void> {
+        const files = this.app.vault.getMarkdownFiles()
+            .filter(file => !this.shouldIgnorePath(file.path))
+            .sort((a, b) => a.path.localeCompare(b.path));
+        const SLICE = 5;
+        let processed = 0;
+        log.info("Yjs lazy vault scan started", { files: files.length });
+
+        for (let offset = 0; offset < files.length; offset += SLICE) {
+            if (this.stopped) {
+                return;
+            }
+            const slice = files.slice(offset, offset + SLICE);
+            for (const file of slice) {
+                await this.ensureFile(file);
+                processed++;
+            }
+            await sleep(16);
+        }
+        log.info("Yjs lazy vault scan complete", { processed });
     }
 
 }

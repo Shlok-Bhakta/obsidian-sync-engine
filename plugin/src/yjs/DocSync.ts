@@ -4,6 +4,7 @@ import { ChangeSet } from "@codemirror/state";
 import { outboxData } from "../../../shared/types";
 import { MARKDOWN_FIELD } from "../../../shared/yjsSeed";
 import { YjsStateStore } from "./YjsStateStore";
+import { YjsStateWriteCoalescer } from "./YjsStateWriteCoalescer";
 import { errorContext } from "../../../shared/logger";
 import { log } from "../logger";
 
@@ -23,6 +24,7 @@ export class DocSync {
         private readonly stateStore: YjsStateStore,
         private readonly path: string,
         initialState: Uint8Array,
+        private readonly stateCoalescer?: YjsStateWriteCoalescer,
     ) {
         this.db = db;
         Y.applyUpdateV2(this.ydoc, initialState);
@@ -48,7 +50,19 @@ export class DocSync {
     }
 
     public async persistState(): Promise<void> {
+        if (this.stateCoalescer) {
+            this.stateCoalescer.schedule(this.path, () => Y.encodeStateAsUpdateV2(this.ydoc));
+            return;
+        }
         await this.stateStore.put(this.path, Y.encodeStateAsUpdateV2(this.ydoc));
+    }
+
+    public async flushPersistedState(): Promise<void> {
+        if (this.stateCoalescer) {
+            await this.stateCoalescer.flushPath(this.path);
+            return;
+        }
+        await this.persistState();
     }
 
     public async replaceState(state: Uint8Array): Promise<void> {
@@ -58,7 +72,11 @@ export class DocSync {
         this.ytext = this.ydoc.getText(MARKDOWN_FIELD);
         this.localRevision++;
         this.localEditRevision = 0;
-        await this.persistState();
+        if (this.stateCoalescer) {
+            await this.stateCoalescer.persistNow(this.path, this.ydoc);
+        } else {
+            await this.persistState();
+        }
     }
 
     public async replaceStateIfRevision(state: Uint8Array, expectedRevision: number): Promise<boolean> {

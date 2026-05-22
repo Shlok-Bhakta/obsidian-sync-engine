@@ -32,8 +32,13 @@ export interface OutboxStore {
     releaseSegment(segment: OutboxSegment): Promise<void>;
 }
 
-const MAX_ACTIVE_RECORDS = 100;
-const MAX_ACTIVE_BYTES = 256 * 1024;
+const DEFAULT_MAX_ACTIVE_RECORDS = 100;
+const DEFAULT_MAX_ACTIVE_BYTES = 256 * 1024;
+
+export type OutboxSegmentLimits = {
+	maxRecords: number;
+	maxBytes: number;
+};
 const DEFAULT_META: OutboxMeta = {
     nextRowId: 1,
     nextSegmentId: 1,
@@ -62,7 +67,14 @@ export class JsonlOutboxStore implements OutboxStore {
     private queue: Promise<void> = Promise.resolve();
     private metaDirty = false;
 
-    constructor(private readonly app: App, manifest: PluginManifest) {
+    constructor(
+        private readonly app: App,
+        manifest: PluginManifest,
+        private readonly segmentLimits: OutboxSegmentLimits = {
+            maxRecords: DEFAULT_MAX_ACTIVE_RECORDS,
+            maxBytes: DEFAULT_MAX_ACTIVE_BYTES,
+        },
+    ) {
         this.dir = normalizePath(`${app.vault.configDir}/plugins/${manifest.id}/outbox`);
         this.activePath = normalizePath(`${this.dir}/active.jsonl`);
         this.metaPath = normalizePath(`${this.dir}/meta.json`);
@@ -117,7 +129,7 @@ export class JsonlOutboxStore implements OutboxStore {
                 activeBytes: this.activeBytes,
             });
 
-            if (this.activeRecords >= MAX_ACTIVE_RECORDS || this.activeBytes >= MAX_ACTIVE_BYTES) {
+            if (this.activeRecords >= this.segmentLimits.maxRecords || this.activeBytes >= this.segmentLimits.maxBytes) {
                 await this.sealActiveSegment();
             }
 
