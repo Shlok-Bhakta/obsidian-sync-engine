@@ -1,7 +1,7 @@
 import { App, Notice, TFile, TFolder, normalizePath } from "obsidian";
 import * as Y from "yjs";
 import { OutboxSegment, OutboxStore } from "db/db";
-import { BootstrapStatus, opType, ServerChange, SyncMutation, wsPacket } from "../../../shared/types";
+import { BootstrapStatus, EditorPresence, opType, ServerChange, SyncMutation, wsPacket } from "../../../shared/types";
 import { decodePacket, encodePacket, encodeUpdateBatchJsonl, PROTOCOL_VERSION } from "../../../shared/protocol";
 import { docStateFromContent, MARKDOWN_FIELD } from "../../../shared/yjsSeed";
 import { buildUploadFromSyncedDoc, shouldApplyDocSyncCatchUp } from "../../../shared/yjsUpload";
@@ -123,6 +123,9 @@ export class SyncClient {
         private readonly onRemoteConfigApplied: (path: string, bytes: Uint8Array) => void = () => {},
         private readonly onOpenYjsContent: (path: string, content: string) => Promise<boolean> = async () => false,
         private readonly flushOpenYjsChanges: (path: string) => Promise<void> = async () => {},
+        private readonly onEditorPresence: (presence: EditorPresence) => void = () => {},
+        private readonly onEditorPresenceDisconnect: (clientId: string) => void = () => {},
+        private readonly onEditorPresenceReset: () => void = () => {},
         private readonly pluginId = "obsidian-sync-engine",
     ) {
         this.serverUrl = toWebSocketUrl(settings.backendUrl);
@@ -261,6 +264,26 @@ export class SyncClient {
         this.log.debug("uploading blob", { path, byteSize: bytes.byteLength, contentSha256 });
         const upload = await this.blobClient.upload(path, bytes, contentSha256, this.clientId);
         return { blobUploadId: upload.uploadId, byteSize: bytes.byteLength, contentSha256 };
+    }
+
+    sendEditorPresence(path: string, line: number, ch: number, color: string): void {
+        const ws = this.ws;
+        if (!ws || ws.readyState !== WebSocket.OPEN || !this.authenticated) {
+            return;
+        }
+        try {
+            ws.send(encodePacket({
+                type: opType.EditorPresenceUpdate,
+                clientId: this.clientId,
+                clientName: this.clientName,
+                path,
+                line,
+                ch,
+                color,
+            }));
+        } catch (error) {
+            this.log.warn("failed to send editor presence", { path, ...errorContext(error) });
+        }
     }
 
     async generateBootstrapLink(vaultName: string, configDir: string, pluginId: string): Promise<void> {
@@ -1265,6 +1288,7 @@ export class SyncClient {
                 this.startupSynced = false;
                 this.connectSoon();
             }
+            this.onEditorPresenceReset();
             this.log.debug("websocket closed");
         });
         nextWs.addEventListener("message", event => {
@@ -1272,6 +1296,16 @@ export class SyncClient {
                 const msg = decodePacket(readSocketMessage(event));
                 if (msg.type === opType.BootstrapStatus) {
                     this.onBootstrapStatus(msg);
+                    return;
+                }
+                if (msg.type === opType.EditorPresenceUpdate) {
+                    if (msg.clientId !== this.clientId) {
+                        this.onEditorPresence(msg);
+                    }
+                    return;
+                }
+                if (msg.type === opType.EditorPresenceDisconnect) {
+                    this.onEditorPresenceDisconnect(msg.clientId);
                     return;
                 }
                 if (msg.type === opType.ChangeBatch || msg.type === opType.SnapshotReset) {
