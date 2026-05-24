@@ -86,3 +86,30 @@ If your plugin does not need CSS, delete this file.
 	margin-top: 8px;
 	font-size: var(--font-ui-small);
 }
+
+.sync-engine-remote-cursor {
+	position: fixed;
+	width: 2px;
+	height: 1.25em;
+	overflow: visible;
+	background: var(--sync-engine-presence-color);
+	pointer-events: none;
+	z-index: 9999;
+}
+
+.sync-engine-remote-cursor__tag {
+	position: absolute;
+	top: -1.5em;
+	left: 0;
+	max-width: 140px;
+	overflow: hidden;
+	padding: 1px 5px;
+	border-radius: 4px;
+	background: var(--sync-engine-presence-color);
+	color: var(--sync-engine-presence-foreground);
+	font-size: var(--font-ui-smaller);
+	font-weight: 600;
+	line-height: 1.35;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}

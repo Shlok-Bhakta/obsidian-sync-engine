@@ -4,7 +4,7 @@ import {DEFAULT_SETTINGS, SyncEngineSettings, SyncEngineSettingTab} from "./sett
 import { JsonlOutboxStore, OutboxStore } from 'db/db';
 import { EditorView, ViewUpdate } from "@codemirror/view";
 import { EditorSelection } from "@codemirror/state";
-import { BootstrapStatus, outboxData, Path } from "../../shared/types";
+import { BootstrapStatus, EditorPresence, outboxData, Path } from "../../shared/types";
 import { DocSync } from 'yjs/DocSync';
 import { SyncClient } from 'sync/SyncClient';
 import { editorViewFor, fileForEditorView } from 'utils/editorFile';
@@ -18,6 +18,9 @@ import { log } from "./logger";
 const INLINE_BYTES_LIMIT = 16 * 1024;
 const CONFIG_DIR_POLL_MS = Platform.isMobile ? 30_000 : 2000;
 type ConfigDirScanMode = "baseline" | "enqueue";
+type RemoteEditorPresence = EditorPresence & {
+	updatedAt: number;
+};
 
 function generateClientId(): string {
 	return "obs_client_" + crypto.randomUUID();
@@ -66,6 +69,100 @@ function mapPositionThroughReplacement(position: number, from: number, to: numbe
 	return from + insertLength;
 }
 
+function parseRgb(value: string): { r: number; g: number; b: number } | null {
+	const hex = value.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+	if (hex) {
+		const raw = hex[1] ?? "";
+		const full = raw.length === 3 ? raw.split("").map(char => char + char).join("") : raw;
+		return {
+			r: Number.parseInt(full.slice(0, 2), 16),
+			g: Number.parseInt(full.slice(2, 4), 16),
+			b: Number.parseInt(full.slice(4, 6), 16),
+		};
+	}
+	const rgb = value.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+	if (!rgb) {
+		return null;
+	}
+	return {
+		r: Math.max(0, Math.min(255, Number(rgb[1]))),
+		g: Math.max(0, Math.min(255, Number(rgb[2]))),
+		b: Math.max(0, Math.min(255, Number(rgb[3]))),
+	};
+}
+
+function resolveCssColor(value: string): { r: number; g: number; b: number } | null {
+	if (typeof document === "undefined") {
+		return null;
+	}
+	const probe = document.createElement("span");
+	probe.style.color = value;
+	document.body.appendChild(probe);
+	const resolved = getComputedStyle(probe).color;
+	probe.remove();
+	return parseRgb(resolved);
+}
+
+function rgbToHsl({ r, g, b }: { r: number; g: number; b: number }): { h: number; s: number; l: number } {
+	const red = r / 255;
+	const green = g / 255;
+	const blue = b / 255;
+	const max = Math.max(red, green, blue);
+	const min = Math.min(red, green, blue);
+	const l = (max + min) / 2;
+	if (max === min) {
+		return { h: 0, s: 0, l };
+	}
+	const delta = max - min;
+	const s = l > 0.5 ? delta / (2 - max - min) : delta / (max + min);
+	const h = max === red
+		? (green - blue) / delta + (green < blue ? 6 : 0)
+		: max === green
+			? (blue - red) / delta + 2
+			: (red - green) / delta + 4;
+	return { h: h * 60, s, l };
+}
+
+function hslToRgb(h: number, s: number, l: number): { r: number; g: number; b: number } {
+	const chroma = (1 - Math.abs(2 * l - 1)) * s;
+	const x = chroma * (1 - Math.abs((h / 60) % 2 - 1));
+	const m = l - chroma / 2;
+	const [red, green, blue] =
+		h < 60 ? [chroma, x, 0] :
+		h < 120 ? [x, chroma, 0] :
+		h < 180 ? [0, chroma, x] :
+		h < 240 ? [0, x, chroma] :
+		h < 300 ? [x, 0, chroma] :
+		[chroma, 0, x];
+	return {
+		r: Math.round((red + m) * 255),
+		g: Math.round((green + m) * 255),
+		b: Math.round((blue + m) * 255),
+	};
+}
+
+function rgbToHex({ r, g, b }: { r: number; g: number; b: number }): string {
+	return `#${[r, g, b].map(channel => channel.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function pickPresenceColor(): string {
+	const accentValue = getComputedStyle(document.body).getPropertyValue("--interactive-accent").trim();
+	const accent = resolveCssColor(accentValue || "rgb(124, 58, 237)") ?? { r: 124, g: 58, b: 237 };
+	const base = rgbToHsl(accent);
+	const color = hslToRgb(Math.floor(Math.random() * 360), Math.max(0.55, base.s), Math.max(0.38, Math.min(0.68, base.l)));
+	return rgbToHex(color);
+}
+
+function textColorForBackground(color: string): string {
+	const rgb = parseRgb(color) ?? resolveCssColor(color) ?? { r: 0, g: 0, b: 0 };
+	const linear = [rgb.r, rgb.g, rgb.b].map(channel => {
+		const value = channel / 255;
+		return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+	}) as [number, number, number];
+	const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+	return luminance > 0.48 ? "#000000" : "#ffffff";
+}
+
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
 	const hash = await crypto.subtle.digest("SHA-256", exactArrayBuffer(bytes));
 	return [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -94,6 +191,9 @@ export default class SyncEngine extends Plugin {
 	/** Last config file bytes applied from the server during startup/live pull. */
 	private serverConfigBytes = new Map<Path, Uint8Array>();
 	private serverConfigSha = new Map<Path, string>();
+	private readonly remoteEditorPresences = new Map<string, RemoteEditorPresence>();
+	private readonly remotePresenceEls = new Map<string, HTMLElement>();
+	private localPresenceColor = "#7c3aed";
 	async onload() {
 		await this.loadSettings();
 		log.info("plugin loading", {
@@ -109,6 +209,7 @@ export default class SyncEngine extends Plugin {
 		this.pendingDocs = new Map<Path, Promise<DocSync>>();
 		this.editorChangeQueues = new Map<Path, Promise<void>>();
 		this.pruningDocs = new Set<Path>();
+		this.localPresenceColor = pickPresenceColor();
 		await this.db.open();
 		await this.yjsStateStore.open();
 		this.bootstrapStatusBarEl = this.addStatusBarItem();
@@ -159,6 +260,9 @@ export default class SyncEngine extends Plugin {
 			},
 			(path, content) => this.applyRemoteYjsContentToOpenEditors(path, content),
 			(path) => this.flushEditorChangeQueue(path),
+			(presence) => this.setRemoteEditorPresence(presence),
+			(clientId) => this.removeRemoteEditorPresence(clientId),
+			() => this.clearRemoteEditorPresences(),
 			this.manifest.id,
 		);
 		this.app.workspace.onLayoutReady(() => {
@@ -203,6 +307,9 @@ export default class SyncEngine extends Plugin {
 
 		this.addSettingTab(new SyncEngineSettingTab(this.app, this));
 		this.registerEditorExtension(this.makeEditorOutboxExtension());
+		this.registerEditorExtension(this.makeEditorPresenceSenderExtension());
+		this.registerDomEvent(window, "scroll", () => this.renderRemoteEditorPresences(), true);
+		this.registerDomEvent(window, "resize", () => this.renderRemoteEditorPresences());
 	}
 
 	private makeEditorOutboxExtension(){
@@ -223,6 +330,111 @@ export default class SyncEngine extends Plugin {
 			}
 			this.queueEditorChange(update, pathID);
 		});
+	}
+
+	private makeEditorPresenceSenderExtension() {
+		return EditorView.updateListener.of((update: ViewUpdate) => {
+			if (this.remoteEditorDispatches.has(update.view)) {
+				return;
+			}
+			if (!update.selectionSet && !update.docChanged) {
+				return;
+			}
+			this.sendActiveEditorPresence();
+		});
+	}
+
+	private sendActiveEditorPresence(): void {
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (!view?.file) {
+			return;
+		}
+		const cursor = view.editor.getCursor();
+		this.syncClient.sendEditorPresence(view.file.path, cursor.line, cursor.ch, this.localPresenceColor);
+	}
+
+	private setRemoteEditorPresence(presence: EditorPresence): void {
+		this.remoteEditorPresences.set(presence.clientId, {
+			...presence,
+			updatedAt: Date.now(),
+		});
+		this.renderRemoteEditorPresences();
+	}
+
+	private removeRemoteEditorPresence(clientId: string): void {
+		if (!this.remoteEditorPresences.delete(clientId)) {
+			return;
+		}
+		this.remotePresenceEls.get(clientId)?.remove();
+		this.remotePresenceEls.delete(clientId);
+	}
+
+	private clearRemoteEditorPresences(): void {
+		if (this.remoteEditorPresences.size === 0) {
+			return;
+		}
+		this.remoteEditorPresences.clear();
+		for (const el of this.remotePresenceEls.values()) {
+			el.remove();
+		}
+		this.remotePresenceEls.clear();
+	}
+
+	private renderRemoteEditorPresences(): void {
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		const editorView = view ? editorViewFor(view.editor) : null;
+		const activePath = view?.file?.path;
+		for (const [clientId, presence] of this.remoteEditorPresences) {
+			const el = this.getRemotePresenceEl(presence);
+			if (!editorView || presence.path !== activePath) {
+				el.hide();
+				continue;
+			}
+			const pos = this.editorOffsetForCursor(editorView, presence.line, presence.ch);
+			const coords = editorView.coordsAtPos(pos);
+			if (!coords) {
+				el.hide();
+				continue;
+			}
+			el.show();
+			el.style.left = `${coords.left}px`;
+			el.style.top = `${coords.top}px`;
+		}
+		for (const clientId of [...this.remotePresenceEls.keys()]) {
+			if (!this.remoteEditorPresences.has(clientId)) {
+				this.remotePresenceEls.get(clientId)?.remove();
+				this.remotePresenceEls.delete(clientId);
+			}
+		}
+	}
+
+	private getRemotePresenceEl(presence: RemoteEditorPresence): HTMLElement {
+		const existing = this.remotePresenceEls.get(presence.clientId);
+		if (existing) {
+			existing.style.setProperty("--sync-engine-presence-color", presence.color);
+			existing.style.setProperty("--sync-engine-presence-foreground", textColorForBackground(presence.color));
+			const tag = existing.querySelector(".sync-engine-remote-cursor__tag");
+			if (tag) {
+				tag.textContent = presence.clientName || "Peer";
+			}
+			return existing;
+		}
+		const el = document.createElement("div");
+		el.addClass("sync-engine-remote-cursor");
+		el.style.setProperty("--sync-engine-presence-color", presence.color);
+		el.style.setProperty("--sync-engine-presence-foreground", textColorForBackground(presence.color));
+		const tag = document.createElement("div");
+		tag.addClass("sync-engine-remote-cursor__tag");
+		tag.textContent = presence.clientName || "Peer";
+		el.appendChild(tag);
+		document.body.appendChild(el);
+		this.remotePresenceEls.set(presence.clientId, el);
+		return el;
+	}
+
+	private editorOffsetForCursor(editorView: EditorView, line: number, ch: number): number {
+		const lineInfo = editorView.state.doc.line(Math.min(editorView.state.doc.lines, line + 1));
+		return Math.min(lineInfo.to, lineInfo.from + ch);
 	}
 
 	private queueEditorChange(update: ViewUpdate, pathID: Path): void {
@@ -793,6 +1005,7 @@ export default class SyncEngine extends Plugin {
 		}
 		this.syncClient?.stop();
 		this.yjsIndexer?.stop();
+		this.clearRemoteEditorPresences();
 		void this.db.close().catch(error => {
 			log.error("failed to close outbox store", errorContext(error));
 		});
