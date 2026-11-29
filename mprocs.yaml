@@ -5,6 +5,8 @@ procs:
     shell: "cd server && bun i && bun run dev"
     env:
       DATABASE_URL: "postgres://postgres:postgres@localhost:5433/dev_db"
+      BOOTSTRAP_TOKEN: "banana"
+      PUBLIC_SERVER_URL: "https://obsidian-hono.shloklab.us"
   tests:
     shell: "cd server && bun test --watch"
     env:
